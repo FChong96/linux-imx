@@ -126,3 +126,15 @@ source "drivers/gpu/drm/imx/ipuv3/Kconfig"
 source "drivers/gpu/drm/imx/lcdif/Kconfig"
 source "drivers/gpu/drm/imx/lcdifv3/Kconfig"
 source "drivers/gpu/drm/imx/lcdc/Kconfig"
+
+config DRM_IMX_EPDC
+	bool "Atomic modesetting for the i.MX8ULP EPDC"
+	depends on ARCH_MXC && OF
+	depends on DRM=y && FB_MXC_EINK_V2_PANEL=y
+	select DRM_KMS_HELPER
+	select DRM_GEM_DMA_HELPER
+	help
+	  Enable an atomic KMS interface for the i.MX8ULP electrophoretic
+	  display controller. The i.MX8ULP EPDC compatible selects this
+	  interface; the legacy i.MX7D compatible selects fbdev.
+	  This interface updates damaged regions using the ePxP DMA engine.

@@ -44,6 +44,14 @@
 #include <linux/dma/imx-dma.h>
 #include <asm/cacheflush.h>
 
+#include <drm/drm_fb_dma_helper.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_print.h>
+#include <drm/drm_gem_dma_helper.h>
+#include <drm/drm_rect.h>
+#include <drm/imx_epdc.h>
+
 #include "epdc_v2_regs.h"
 
 #define EPDC_STANDARD_MODE
@@ -95,10 +103,20 @@ struct update_marker_data {
 	int lut_num;
 	bool collision_test;
 	bool waiting;
+	int status;
+};
+
+struct epdc_dma_source {
+	enum imx_epdc_refresh_policy policy;
+	struct drm_framebuffer *fb;
+	dma_addr_t addr;
+	u32 pitch;
+	u32 cpp;
 };
 
 struct update_desc_list {
 	struct list_head list;
+	struct epdc_dma_source source;
 	struct mxcfb_update_data upd_data;/* Update parameters */
 	u32 epdc_offs;		/* Added to buffer ptr to resolve alignment */
 	u32 epdc_stride;	/* Depends on rotation & whether we skip PxP */
@@ -121,6 +139,8 @@ struct update_data_list {
 
 struct mxc_epdc_fb_data {
 	struct fb_info info;
+	struct imx_epdc_drm *drm;
+	struct completion firmware_done;
 	struct fb_var_screeninfo epdc_fb_var; /* Internal copy of screeninfo
 						so we can sync changes to it */
 	u32 pseudo_palette[16];
@@ -226,6 +246,7 @@ struct mxc_epdc_fb_data {
 	/* FB elements related to PxP DMA */
 	struct completion pxp_tx_cmpl;
 	struct pxp_channel *pxp_chan;
+	struct device *pxp_dma_dev;
 	struct pxp_config_data pxp_conf;
 	struct dma_async_tx_descriptor *txd;
 	dma_cookie_t cookie;
@@ -477,7 +498,8 @@ static void mxc_epdc_fb_flush_updates(struct mxc_epdc_fb_data *fb_data);
 static int mxc_epdc_fb_blank(int blank, struct fb_info *info);
 static int mxc_epdc_fb_init_hw(struct fb_info *info);
 static int pxp_legacy_process(struct mxc_epdc_fb_data *fb_data,
-			      u32 src_width, u32 src_height,
+			      u32 src_width, u32 src_height, u32 cpp,
+			      u32 input_format,
 			      struct mxcfb_rect *update_region);
 static int pxp_process_dithering(struct mxc_epdc_fb_data *fb_data,
 			      struct mxcfb_rect *update_region);
@@ -2241,6 +2263,29 @@ static int mxc_epdc_fb_set_upd_scheme(u32 upd_scheme, struct fb_info *info)
 	return 0;
 }
 
+static void epdc_free_update_desc(struct update_desc_list *desc)
+{
+	if (IS_ENABLED(CONFIG_DRM_IMX_EPDC) && desc->source.fb)
+		drm_framebuffer_put(desc->source.fb);
+	kfree(desc);
+}
+
+static void epdc_fail_update(struct update_desc_list *desc, int status)
+{
+	struct update_marker_data *marker, *tmp;
+
+	list_for_each_entry_safe(marker, tmp, &desc->upd_marker_list, upd_list) {
+		list_del_init(&marker->upd_list);
+		list_del_init(&marker->full_list);
+		marker->status = status;
+		if (marker->waiting)
+			complete(&marker->update_completion);
+		else
+			kfree(marker);
+	}
+	epdc_free_update_desc(desc);
+}
+
 static void copy_before_process(struct mxc_epdc_fb_data *fb_data,
 	struct update_data_list *upd_data_list)
 {
@@ -2401,6 +2446,26 @@ static int epdc_working_buffer_update(struct mxc_epdc_fb_data *fb_data,
 	return 0;
 }
 
+/* The monochrome plane interprets the R8 sample as panel luminance. */
+static bool epdc_prepared_gray(const struct epdc_dma_source *source)
+{
+	return source->fb && source->fb->format->format == DRM_FORMAT_R8;
+}
+
+static void epdc_prepare_gray(struct mxc_epdc_fb_data *fb_data,
+			      struct update_data_list *update)
+{
+	struct update_desc_list *desc = update->update_desc;
+	const struct mxcfb_rect *rect = &desc->upd_data.update_region;
+
+	update->phys_addr = desc->source.addr;
+	update->virt_addr = NULL;
+	desc->epdc_stride = desc->source.pitch;
+	desc->epdc_offs = rect->top * desc->epdc_stride + rect->left;
+	if (fb_data->power_state == POWER_STATE_OFF || fb_data->powering_down)
+		epdc_powerup(fb_data);
+}
+
 static int epdc_process_update(struct update_data_list *upd_data_list,
 				   struct mxc_epdc_fb_data *fb_data)
 {
@@ -2418,7 +2483,8 @@ static int epdc_process_update(struct update_data_list *upd_data_list,
 	bool use_temp_buf = false;
 	struct mxcfb_rect temp_buf_upd_region;
 	struct update_desc_list *upd_desc_list = upd_data_list->update_desc;
-
+	const struct epdc_dma_source *source = &upd_desc_list->source;
+	u32 input_format;
 	int ret;
 
 	/*
@@ -2441,7 +2507,15 @@ static int epdc_process_update(struct update_data_list *upd_data_list,
 		src_upd_region = &upd_desc_list->upd_data.update_region;
 	}
 
-	bytes_per_pixel = fb_data->epdc_fb_var.bits_per_pixel/8;
+	if (source->fb) {
+		src_width = source->pitch / source->cpp;
+		src_height = source->fb->height;
+		bytes_per_pixel = source->cpp;
+		input_format = source->cpp == 2 ? PXP_PIX_FMT_RGB565 : PXP_PIX_FMT_XRGB32;
+	} else {
+		bytes_per_pixel = fb_data->epdc_fb_var.bits_per_pixel / 8;
+		input_format = fb_data->pxp_conf.s0_param.pixel_fmt;
+	}
 
 	/*
 	 * SW workaround for PxP limitation (for pre-v2.0 HW)
@@ -2600,7 +2674,9 @@ static int epdc_process_update(struct update_data_list *upd_data_list,
 
 	/* Source address either comes from alternate buffer
 	   provided in update data, or from the framebuffer. */
-	if (use_temp_buf)
+	if (source->fb)
+		sg_dma_address(&fb_data->sg[0]) = source->addr + pxp_input_offs;
+	else if (use_temp_buf)
 		sg_dma_address(&fb_data->sg[0]) =
 			fb_data->phys_addr_copybuf;
 	else if (upd_desc_list->upd_data.flags & EPDC_FLAG_USE_ALT_BUFFER)
@@ -2646,8 +2722,8 @@ static int epdc_process_update(struct update_data_list *upd_data_list,
 
 #ifdef	USE_PS_AS_OUTPUT
 	/* This is a blocking call, so upon return PxP tx should be done */
-	ret = pxp_legacy_process(fb_data, src_width, src_height,
-		&pxp_upd_region);
+	ret = pxp_legacy_process(fb_data, src_width, src_height, bytes_per_pixel,
+				 input_format, &pxp_upd_region);
 	if (ret) {
 		dev_err(fb_data->dev, "Unable to submit PxP update task.\n");
 		mutex_unlock(&fb_data->pxp_mutex);
@@ -2742,6 +2818,11 @@ static int epdc_submit_merge(struct update_desc_list *upd_desc_list,
 	struct mxcfb_rect *arect, *brect;
 	struct mxcfb_rect combine;
 	bool use_flags = false;
+
+	/* A merged update must read from one source framebuffer. */
+	if (upd_desc_list->source.fb != update_to_merge->source.fb ||
+	    upd_desc_list->source.policy != update_to_merge->source.policy)
+		return MERGE_BLOCK;
 
 	a = &upd_desc_list->upd_data;
 	b = &update_to_merge->upd_data;
@@ -2859,9 +2940,9 @@ static void epdc_submit_work_func(struct work_struct *work)
 
 		dev_dbg(fb_data->dev, "A collision update is ready to go!\n");
 
-		/* Force waveform mode to auto for resubmitted collisions */
-		next_update->update_desc->upd_data.waveform_mode =
-			WAVEFORM_MODE_AUTO;
+		/* Re-evaluate automatic updates after a collision. */
+		if (next_update->update_desc->source.policy == IMX_EPDC_AUTO)
+			next_update->update_desc->upd_data.waveform_mode = WAVEFORM_MODE_AUTO;
 
 		/*
 		 * We have a collision cleared, so select it for resubmission.
@@ -2881,7 +2962,7 @@ static void epdc_submit_work_func(struct work_struct *work)
 				dev_dbg(fb_data->dev,
 					"Update merged [collision]\n");
 				list_del_init(&next_update->update_desc->list);
-				kfree(next_update->update_desc);
+				epdc_free_update_desc(next_update->update_desc);
 				next_update->update_desc = NULL;
 				list_del_init(&next_update->list);
 				/* Add to free buffer list */
@@ -2951,7 +3032,7 @@ static void epdc_submit_work_func(struct work_struct *work)
 					dev_dbg(fb_data->dev,
 						"Update merged [queue]\n");
 					list_del_init(&next_desc->list);
-					kfree(next_desc);
+					epdc_free_update_desc(next_desc);
 					break;
 				case MERGE_FAIL:
 					dev_dbg(fb_data->dev,
@@ -2994,7 +3075,17 @@ static void epdc_submit_work_func(struct work_struct *work)
 	/*XXX if we use external mode, we should first use pxp
 	 * to update upd buffer data to working buffer first.
 	 */
-	if ((fb_data->epdc_fb_var.rotate == FB_ROTATE_UR) &&
+	if (IS_ENABLED(CONFIG_DRM_IMX_EPDC) && upd_data_list->update_desc->source.fb)
+		drm_dbg_kms(upd_data_list->update_desc->source.fb->dev,
+			    "EPDC prepare order=%u format=%p4cc\n",
+			    upd_data_list->update_desc->update_order,
+			    &upd_data_list->update_desc->source.fb->format->format);
+
+	if (epdc_prepared_gray(&upd_data_list->update_desc->source)) {
+		epdc_prepare_gray(fb_data, upd_data_list);
+		update_addr = upd_data_list->phys_addr + upd_data_list->update_desc->epdc_offs;
+	} else if (!upd_data_list->update_desc->source.fb &&
+		   (fb_data->epdc_fb_var.rotate == FB_ROTATE_UR) &&
 		(fb_data->epdc_fb_var.grayscale == GRAYSCALE_8BIT) &&
 		!is_transform && (proc_data->dither_mode == 0) &&
 		!fb_data->restrict_width) {
@@ -3029,12 +3120,13 @@ static void epdc_submit_work_func(struct work_struct *work)
 		mutex_unlock(&fb_data->queue_mutex);
 
 		/* Perform PXP processing - EPDC power will also be enabled */
-		if (epdc_process_update(upd_data_list, fb_data)) {
+		ret = epdc_process_update(upd_data_list, fb_data);
+		if (ret) {
 			dev_dbg(fb_data->dev, "PXP processing error.\n");
 			/* Protect access to buffer queues and to update HW */
 			mutex_lock(&fb_data->queue_mutex);
 			list_del_init(&upd_data_list->update_desc->list);
-			kfree(upd_data_list->update_desc);
+			epdc_fail_update(upd_data_list->update_desc, ret);
 			upd_data_list->update_desc = NULL;
 			/* Add to free buffer list */
 			list_add_tail(&upd_data_list->list,
@@ -3210,6 +3302,12 @@ static void epdc_submit_work_func(struct work_struct *work)
 	/* Enable Collision and WB complete IRQs */
 	epdc_working_buf_intr(true);
 
+	if (IS_ENABLED(CONFIG_DRM_IMX_EPDC) && upd_data_list->update_desc->source.fb)
+		drm_dbg_kms(upd_data_list->update_desc->source.fb->dev,
+			    "EPDC working buffer order=%u region=%u,%u %ux%u\n",
+			    upd_data_list->update_desc->update_order, adj_update_region.left,
+			    adj_update_region.top, adj_update_region.width, adj_update_region.height);
+
 	/* add working buffer update here for external mode */
 	if (fb_data->epdc_wb_mode)
 		ret = epdc_working_buffer_update(fb_data, upd_data_list,
@@ -3236,6 +3334,14 @@ static void epdc_submit_work_func(struct work_struct *work)
 		fb_data->wv_modes_update = false;
 	}
 
+	if (IS_ENABLED(CONFIG_DRM_IMX_EPDC) && upd_data_list->update_desc->source.fb)
+		drm_dbg_kms(upd_data_list->update_desc->source.fb->dev,
+			    "EPDC submit order=%u waveform=%u temp_index=%d lut=%d hist=%#x mode=%u\n",
+			    upd_data_list->update_desc->update_order,
+			    upd_data_list->update_desc->upd_data.waveform_mode,
+			    __raw_readl(EPDC_TEMP), upd_data_list->lut_num, fb_data->hist_status,
+			    upd_data_list->update_desc->upd_data.update_mode);
+
 	epdc_submit_update(upd_data_list->lut_num,
 			   upd_data_list->update_desc->upd_data.waveform_mode,
 			   upd_data_list->update_desc->upd_data.update_mode,
@@ -3247,8 +3353,10 @@ static void epdc_submit_work_func(struct work_struct *work)
 	mutex_unlock(&fb_data->queue_mutex);
 }
 
-static int mxc_epdc_fb_send_single_update(struct mxcfb_update_data *upd_data,
-				   struct fb_info *info)
+static int mxc_epdc_send_single_update(struct mxcfb_update_data *upd_data,
+				       struct fb_info *info,
+				       const struct epdc_dma_source *source,
+				       struct update_marker_data **completion)
 {
 	struct mxc_epdc_fb_data *fb_data = info ?
 		(struct mxc_epdc_fb_data *)info:g_fb_data;
@@ -3389,17 +3497,22 @@ static int mxc_epdc_fb_send_single_update(struct mxcfb_update_data *upd_data,
 	INIT_LIST_HEAD(&upd_desc->upd_marker_list);
 	upd_desc->upd_data = *upd_data;
 	upd_desc->update_order = fb_data->order_cnt++;
-	list_add_tail(&upd_desc->list, &fb_data->upd_pending_list);
 
-	/* If marker specified, associate it with a completion */
-	if (upd_data->update_marker != 0) {
+	/* The KMS caller owns the marker until it observes completion. */
+	if (upd_data->update_marker || completion) {
 		/* Allocate new update marker and set it up */
 		marker_data = kzalloc(sizeof(struct update_marker_data),
 				GFP_KERNEL);
 		if (!marker_data) {
-			dev_err(fb_data->dev, "No memory for marker!\n");
+			if (upd_data_list)
+				list_add(&upd_data_list->list, &fb_data->upd_buf_free_list);
+			kfree(upd_desc);
 			mutex_unlock(&fb_data->queue_mutex);
 			return -ENOMEM;
+		}
+		if (completion) {
+			marker_data->waiting = true;
+			*completion = marker_data;
 		}
 		list_add_tail(&marker_data->upd_list,
 			&upd_desc->upd_marker_list);
@@ -3413,6 +3526,12 @@ static int mxc_epdc_fb_send_single_update(struct mxcfb_update_data *upd_data,
 		list_add_tail(&marker_data->full_list,
 			&fb_data->full_marker_list);
 	}
+
+	if (IS_ENABLED(CONFIG_DRM_IMX_EPDC) && source) {
+		drm_framebuffer_get(source->fb);
+		upd_desc->source = *source;
+	}
+	list_add_tail(&upd_desc->list, &fb_data->upd_pending_list);
 
 	if (fb_data->upd_scheme != UPDATE_SCHEME_SNAPSHOT) {
 		/* Queued update scheme processing */
@@ -3440,19 +3559,23 @@ static int mxc_epdc_fb_send_single_update(struct mxcfb_update_data *upd_data,
 	 */
 	screen_upd_region = &upd_desc->upd_data.update_region;
 
-	/* Select from PxP output buffers */
-	upd_data_list->phys_addr =
-		fb_data->phys_addr_updbuf[fb_data->upd_buffer_num];
-	upd_data_list->virt_addr =
-		fb_data->virt_addr_updbuf[fb_data->upd_buffer_num];
-	fb_data->upd_buffer_num++;
-	if (fb_data->upd_buffer_num > fb_data->max_num_buffers-1)
-		fb_data->upd_buffer_num = 0;
+	if (epdc_prepared_gray(&upd_desc->source)) {
+		epdc_prepare_gray(fb_data, upd_data_list);
+	} else {
+		/* Select from PxP output buffers */
+		upd_data_list->phys_addr =
+			fb_data->phys_addr_updbuf[fb_data->upd_buffer_num];
+		upd_data_list->virt_addr =
+			fb_data->virt_addr_updbuf[fb_data->upd_buffer_num];
+		fb_data->upd_buffer_num++;
+		if (fb_data->upd_buffer_num > fb_data->max_num_buffers-1)
+			fb_data->upd_buffer_num = 0;
 
-	ret = epdc_process_update(upd_data_list, fb_data);
-	if (ret) {
-		mutex_unlock(&fb_data->pxp_mutex);
-		return ret;
+		ret = epdc_process_update(upd_data_list, fb_data);
+		if (ret) {
+			mutex_unlock(&fb_data->pxp_mutex);
+			return ret;
+		}
 	}
 
 	/* Pass selected waveform mode back to user */
@@ -3566,7 +3689,7 @@ static int mxc_epdc_fb_send_update(struct mxcfb_update_data *upd_data,
 
 	if (!fb_data->restrict_width) {
 		/* No width restriction, send entire update region */
-		return mxc_epdc_fb_send_single_update(upd_data, info);
+		return mxc_epdc_send_single_update(upd_data, info, NULL, NULL);
 	} else {
 		int ret;
 		__u32 width, left;
@@ -3591,7 +3714,7 @@ static int mxc_epdc_fb_send_update(struct mxcfb_update_data *upd_data,
 		}
 
 		if (*region_width <= max_upd_width)
-			return mxc_epdc_fb_send_single_update(upd_data,	info);
+			return mxc_epdc_send_single_update(upd_data, info, NULL, NULL);
 
 		width = *region_width;
 		left = *region_left;
@@ -3601,7 +3724,7 @@ static int mxc_epdc_fb_send_update(struct mxcfb_update_data *upd_data,
 		do {
 			*region_width = max_upd_width;
 			*region_left = left;
-			ret = mxc_epdc_fb_send_single_update(upd_data, info);
+			ret = mxc_epdc_send_single_update(upd_data, info, NULL, NULL);
 			if (ret)
 				return ret;
 			width -= max_upd_width;
@@ -3611,9 +3734,79 @@ static int mxc_epdc_fb_send_update(struct mxcfb_update_data *upd_data,
 		*region_width = width;
 		*region_left = left;
 		upd_data->update_marker = marker;
-		return mxc_epdc_fb_send_single_update(upd_data, info);
+		return mxc_epdc_send_single_update(upd_data, info, NULL, NULL);
 	}
 }
+
+#if IS_ENABLED(CONFIG_DRM_IMX_EPDC)
+int imx_epdc_drm_refresh(struct mxc_epdc_fb_data *fb_data,
+			 struct drm_framebuffer *fb,
+			 const struct drm_rect *damage, unsigned int count,
+			 enum imx_epdc_refresh_policy policy)
+{
+	struct drm_gem_dma_object *gem = drm_fb_dma_get_gem_obj(fb, 0);
+	struct update_marker_data *markers[IMX_EPDC_MAX_DAMAGE];
+	struct epdc_dma_source source = {
+		.fb = fb,
+		.policy = policy,
+		.addr = gem->dma_addr + fb->offsets[0],
+		.pitch = fb->pitches[0],
+		.cpp = fb->format->cpp[0],
+	};
+	u32 waveform = WAVEFORM_MODE_AUTO;
+	unsigned long deadline;
+	unsigned int i, queued;
+	int ret = 0;
+
+	if (policy == IMX_EPDC_DU)
+		waveform = fb_data->wv_modes.mode_du;
+	else if (policy == IMX_EPDC_GC16_FULL)
+		waveform = fb_data->wv_modes.mode_gc16;
+
+	for (queued = 0; queued < count; queued++) {
+		struct mxcfb_update_data update = {
+			.update_region = {
+				.left = damage[queued].x1,
+				.top = damage[queued].y1,
+				.width = drm_rect_width(&damage[queued]),
+				.height = drm_rect_height(&damage[queued]),
+			},
+			.update_mode = policy == IMX_EPDC_GC16_FULL ? UPDATE_MODE_FULL : UPDATE_MODE_PARTIAL,
+			.waveform_mode = waveform,
+			.temp = TEMP_USE_AMBIENT,
+		};
+
+		ret = mxc_epdc_send_single_update(&update, &fb_data->info, &source,
+						  &markers[queued]);
+		if (ret)
+			break;
+	}
+
+	deadline = jiffies + msecs_to_jiffies(5000);
+	for (i = 0; i < queued; i++) {
+		struct update_marker_data *marker = markers[i];
+		unsigned long now = jiffies;
+
+		if (time_before(now, deadline))
+			wait_for_completion_timeout(&marker->update_completion, deadline - now);
+
+		/* The IRQ worker removes the marker under queue_mutex. */
+		mutex_lock(&fb_data->queue_mutex);
+		if (list_empty(&marker->full_list)) {
+			if (!ret)
+				ret = marker->status;
+			kfree(marker);
+		} else {
+			marker->waiting = false;
+			if (!ret)
+				ret = -ETIMEDOUT;
+		}
+		mutex_unlock(&fb_data->queue_mutex);
+	}
+
+	return ret;
+}
+#endif
 
 static int mxc_epdc_fb_wait_update_complete(struct mxcfb_update_marker_data *marker_data,
 						struct fb_info *info)
@@ -4536,7 +4729,7 @@ static void epdc_intr_work_func(struct work_struct *work)
 				}
 
 			/* Free marker list and update descriptor */
-			kfree(fb_data->cur_update->update_desc);
+			epdc_free_update_desc(fb_data->cur_update->update_desc);
 
 			/* Add to free buffer list */
 			list_add_tail(&fb_data->cur_update->list,
@@ -4778,7 +4971,7 @@ static void mxc_epdc_fb_fw_handler(const struct firmware *fw,
 	if (fw == NULL) {
 		/* If default FW file load failed, we give up */
 		if (fb_data->fw_default_load)
-			return;
+			goto done;
 
 		/* Try to load default waveform */
 		dev_dbg(fb_data->dev,
@@ -4787,11 +4980,10 @@ static void mxc_epdc_fb_fw_handler(const struct firmware *fw,
 		ret = request_firmware_nowait(THIS_MODULE, FW_ACTION_UEVENT,
 			"imx/epdc/epdc.fw", fb_data->dev, GFP_KERNEL, fb_data,
 			mxc_epdc_fb_fw_handler);
-		if (ret)
-			dev_err(fb_data->dev,
-				"Failed request_firmware_nowait err %d\n", ret);
-
-		return;
+		if (!ret)
+			return;
+		dev_err(fb_data->dev, "Failed request_firmware_nowait err %d\n", ret);
+		goto done;
 	}
 
 	wv_file = (struct mxcfb_waveform_data_file *)fw->data;
@@ -4822,7 +5014,8 @@ static void mxc_epdc_fb_fw_handler(const struct firmware *fw,
 						GFP_DMA | GFP_KERNEL);
 	if (fb_data->waveform_buffer_virt == NULL) {
 		dev_err(fb_data->dev, "Can't allocate mem for waveform!\n");
-		return;
+		release_firmware(fw);
+		goto done;
 	}
 
 	memcpy(fb_data->waveform_buffer_virt, (u8 *)(fw->data) + wv_data_offs,
@@ -4851,7 +5044,7 @@ static void mxc_epdc_fb_fw_handler(const struct firmware *fw,
 	if (rounded_pix_clk < 0) {
 		dev_err(fb_data->dev,
 			"Failed to round clock rate: %ld\n", rounded_pix_clk);
-		return;
+		goto disable_clocks;
 	}
 
 	if (((rounded_pix_clk >= target_pix_clk + target_pix_clk/100) ||
@@ -4863,7 +5056,7 @@ static void mxc_epdc_fb_fw_handler(const struct firmware *fw,
 			dev_err(fb_data->dev,
 				"Failed to round parent clock rate: %ld\n",
 				rounded_parent_rate);
-			return;
+			goto disable_clocks;
 		}
 
 		epdc_pix_rate = target_pix_clk;
@@ -4876,7 +5069,7 @@ static void mxc_epdc_fb_fw_handler(const struct firmware *fw,
 			dev_err(fb_data->dev,
 				"Failed to round clock rate: %ld\n",
 				rounded_pix_clk);
-			return;
+			goto disable_clocks;
 		}
 		if (((rounded_pix_clk >= target_pix_clk + target_pix_clk/100) ||
 			(rounded_pix_clk <= target_pix_clk - target_pix_clk/100)))
@@ -4934,6 +5127,23 @@ static void mxc_epdc_fb_fw_handler(const struct firmware *fw,
 		dev_err(fb_data->dev,
 			"Wait for initial update complete failed."
 			" Error = 0x%x", ret);
+
+	goto done;
+
+disable_clocks:
+	clk_disable_unprepare(fb_data->epdc_clk_axi);
+	clk_disable_unprepare(fb_data->epdc_clk_ahb);
+done:
+	if (IS_ENABLED(CONFIG_DRM_IMX_EPDC) && fb_data->drm) {
+		if (fb_data->hw_ready) {
+			ret = imx_epdc_drm_register(fb_data->drm);
+			if (ret)
+				dev_err(fb_data->dev, "Failed to register EPDC KMS: %d\n", ret);
+		} else {
+			dev_err(fb_data->dev, "EPDC waveform initialization failed\n");
+		}
+		complete_all(&fb_data->firmware_done);
+	}
 }
 
 static int mxc_epdc_fb_init_hw(struct fb_info *info)
@@ -5002,10 +5212,43 @@ static struct device_attribute fb_attrs[] = {
 };
 
 static const struct of_device_id imx_epdc_dt_ids[] = {
+	{ .compatible = "fsl,imx8ulp-epdc", },
 	{ .compatible = "fsl,imx7d-epdc", },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, imx_epdc_dt_ids);
+
+static void epdc_free_dma_buffers(struct mxc_epdc_fb_data *data)
+{
+	struct device *dev = data->dev;
+	size_t size = data->max_pix_size * 2;
+	int i;
+
+	if (data->working_buffer_virt)
+		dma_free_coherent(dev, data->working_buffer_size,
+				  data->working_buffer_virt, data->working_buffer_phys);
+	if (data->tmp_working_buffer_virt)
+		dma_free_coherent(dev, data->working_buffer_size,
+				  data->tmp_working_buffer_virt, data->tmp_working_buffer_phys);
+	if (data->waveform_buffer_virt)
+		dma_free_coherent(dev, data->waveform_buffer_size,
+				  data->waveform_buffer_virt, data->waveform_buffer_phys);
+	if (data->virt_addr_copybuf)
+		dma_free_coherent(dev, size, data->virt_addr_copybuf, data->phys_addr_copybuf);
+	if (data->virt_addr_y4)
+		dma_free_coherent(dev, size, data->virt_addr_y4, data->phys_addr_y4);
+	if (data->virt_addr_y4c)
+		dma_free_coherent(dev, size, data->virt_addr_y4c, data->phys_addr_y4c);
+	if (data->virt_addr_black)
+		dma_free_coherent(dev, size, data->virt_addr_black, data->phys_addr_black);
+	if (data->virt_addr_updbuf)
+		for (i = 0; i < data->max_num_buffers; i++)
+			kfree(data->virt_addr_updbuf[i]);
+	kfree(data->virt_addr_updbuf);
+	kfree(data->phys_addr_updbuf);
+}
+
+static struct dma_chan *epdc_request_pxp_channel(struct device *dma_dev);
 
 static int mxc_epdc_fb_probe(struct platform_device *pdev)
 {
@@ -5057,16 +5300,16 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 		node = of_find_node_by_phandle(phandle);
 		if (!node) {
 			dev_dbg(&pdev->dev, "not find gpr node by phandle\n");
-			ret = PTR_ERR(node);
+			ret = -ENODEV;
 			goto out_fbdata;
 		}
 		fb_data->gpr = syscon_node_to_regmap(node);
+		of_node_put(node);
 		if (IS_ERR(fb_data->gpr)) {
 			dev_err(&pdev->dev, "failed to get gpr regmap\n");
 			ret = PTR_ERR(fb_data->gpr);
 			goto out_fbdata;
 		}
-		of_node_put(node);
 		fb_data->req_gpr = out_val[1];
 		fb_data->req_bit = out_val[2];
 
@@ -5079,7 +5322,8 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 		if (enable_gpio == -EPROBE_DEFER) {
 			dev_info(&pdev->dev, "GPIO requested is not"
 				"here yet, deferring the probe\n");
-			return -EPROBE_DEFER;
+			ret = -EPROBE_DEFER;
+			goto out_fbdata;
 		}
 		if (!gpio_is_valid(enable_gpio)) {
 			dev_warn(&pdev->dev, "No dt property: en-gpios\n");
@@ -5092,7 +5336,7 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 			if (ret) {
 				dev_err(&pdev->dev, "failed to request gpio"
 					" %d: %d\n", enable_gpio, ret);
-				return -EINVAL;
+				goto out_fbdata;
 			}
 		}
 	}
@@ -5319,21 +5563,21 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 	fb_data->fb_offset = 0;
 	fb_data->eof_sync_period = 0;
 
-	fb_data->epdc_clk_axi = clk_get(fb_data->dev, "epdc_axi");
+	fb_data->epdc_clk_axi = devm_clk_get(fb_data->dev, "epdc_axi");
 	if (IS_ERR(fb_data->epdc_clk_axi)) {
 		ret = PTR_ERR(fb_data->epdc_clk_axi);
 		dev_err(&pdev->dev, "Unable to get EPDC AXI clk."
 			"err = %d\n", ret);
 		goto out_dma_fb;
 	}
-	fb_data->epdc_clk_ahb = clk_get(fb_data->dev, "epdc_ahb");
+	fb_data->epdc_clk_ahb = devm_clk_get(fb_data->dev, "epdc_ahb");
 	if (IS_ERR(fb_data->epdc_clk_ahb)) {
 		ret = PTR_ERR(fb_data->epdc_clk_ahb);
 		dev_err(&pdev->dev, "Unable to get EPDC ahb clk."
 			"err = %d\n", ret);
 		goto out_dma_fb;
 	}
-	fb_data->epdc_clk_pix = clk_get(fb_data->dev, "epdc_pix");
+	fb_data->epdc_clk_pix = devm_clk_get(fb_data->dev, "epdc_pix");
 	if (IS_ERR(fb_data->epdc_clk_pix)) {
 		ret = PTR_ERR(fb_data->epdc_clk_pix);
 		dev_err(&pdev->dev, "Unable to get EPDC pix clk."
@@ -5385,11 +5629,14 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 		list_add(&upd_list->list, &fb_data->upd_buf_free_list);
 	}
 
-	fb_data->virt_addr_updbuf =
-		kzalloc(sizeof(void *) * fb_data->max_num_buffers, GFP_KERNEL);
-	fb_data->phys_addr_updbuf =
-		kzalloc(sizeof(dma_addr_t) * fb_data->max_num_buffers,
-			GFP_KERNEL);
+	fb_data->virt_addr_updbuf = kcalloc(fb_data->max_num_buffers,
+					   sizeof(*fb_data->virt_addr_updbuf), GFP_KERNEL);
+	fb_data->phys_addr_updbuf = kcalloc(fb_data->max_num_buffers,
+					   sizeof(*fb_data->phys_addr_updbuf), GFP_KERNEL);
+	if (!fb_data->virt_addr_updbuf || !fb_data->phys_addr_updbuf) {
+		ret = -ENOMEM;
+		goto out_upd_buffers;
+	}
 	for (i = 0; i < fb_data->max_num_buffers; i++) {
 		/*
 		 * Allocate memory for PxP output buffer.
@@ -5463,7 +5710,7 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 	if (fb_data->working_buffer_virt == NULL) {
 		dev_err(&pdev->dev, "Can't allocate mem for working buf!\n");
 		ret = -ENOMEM;
-		goto out_copybuffer;
+		goto out_upd_buffers;
 	}
 
 	/* initialize the working buffer */
@@ -5481,7 +5728,7 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 	if (fb_data->tmp_working_buffer_virt == NULL) {
 		dev_err(&pdev->dev, "Can't allocate mem for tmp working buf!\n");
 		ret = -ENOMEM;
-		goto out_copybuffer;
+		goto out_upd_buffers;
 	}
 
 	/* Initialize EPDC pins */
@@ -5489,7 +5736,7 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 	if (IS_ERR(pinctrl)) {
 		dev_err(&pdev->dev, "can't get/select pinctrl\n");
 		ret = PTR_ERR(pinctrl);
-		goto out_copybuffer;
+		goto out_upd_buffers;
 	}
 
 	fb_data->in_init = false;
@@ -5512,11 +5759,11 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 	/* Initialize marker list */
 	INIT_LIST_HEAD(&fb_data->full_marker_list);
 
-	/* Initialize all LUTs to inactive */
-	fb_data->lut_update_order =
-		kzalloc(fb_data->num_luts * sizeof(u32), GFP_KERNEL);
-	for (i = 0; i < fb_data->num_luts; i++)
-		fb_data->lut_update_order[i] = 0;
+	fb_data->lut_update_order = kcalloc(fb_data->num_luts, sizeof(u32), GFP_KERNEL);
+	if (!fb_data->lut_update_order) {
+		ret = -ENOMEM;
+		goto out_upd_buffers;
+	}
 
 	INIT_DELAYED_WORK(&fb_data->epdc_done_work, epdc_done_work_func);
 	fb_data->epdc_submit_workqueue = alloc_workqueue("EPDC Submit",
@@ -5527,6 +5774,10 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 					WQ_MEM_RECLAIM | WQ_HIGHPRI |
 					WQ_CPU_INTENSIVE | WQ_UNBOUND, 1);
 	INIT_WORK(&fb_data->epdc_intr_work, epdc_intr_work_func);
+	if (!fb_data->epdc_submit_workqueue || !fb_data->epdc_intr_workqueue) {
+		ret = -ENOMEM;
+		goto out_dma_work_buf;
+	}
 
 	/* Retrieve EPDC IRQ num */
 	irq = platform_get_irq(pdev, 0);
@@ -5535,22 +5786,14 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 		ret = -ENODEV;
 		goto out_dma_work_buf;
 	}
-	fb_data->epdc_irq = irq;
-
 	/* Register IRQ handler */
-	ret = devm_request_irq(&pdev->dev, fb_data->epdc_irq,
-				mxc_epdc_irq_handler, 0, "epdc", fb_data);
+	ret = devm_request_irq(&pdev->dev, irq, mxc_epdc_irq_handler, 0,
+			       "epdc", fb_data);
 	if (ret) {
-		dev_err(&pdev->dev, "request_irq (%d) failed with error %d\n",
-			fb_data->epdc_irq, ret);
-		ret = -ENODEV;
+		dev_err(&pdev->dev, "request_irq (%d) failed with error %d\n", irq, ret);
 		goto out_dma_work_buf;
 	}
-
-#ifdef CONFIG_FB_MXC_EINK_AUTO_UPDATE_MODE
-	info->fbdefio = &mxc_epdc_fb_defio;
-	fb_deferred_io_init(info);
-#endif
+	fb_data->epdc_irq = irq;
 
 	/* get pmic regulators */
 	fb_data->display_regulator = devm_regulator_get_optional(&pdev->dev, "DISPLAY");
@@ -5711,11 +5954,54 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 	fb_data->updates_active = false;
 	fb_data->pwrdown_delay = 0;
 
+	if (IS_ENABLED(CONFIG_DRM_IMX_EPDC) &&
+	    of_device_is_compatible(np, "fsl,imx8ulp-epdc")) {
+		struct dma_chan *chan;
+
+		if (fb_data->rev < 20 || fb_data->restrict_width) {
+			ret = -EOPNOTSUPP;
+			goto out_lutmap;
+		}
+
+		/* PRIME buffers must be mapped for the engine that fetches pixels. */
+		chan = epdc_request_pxp_channel(NULL);
+		if (!chan) {
+			ret = -EPROBE_DEFER;
+			goto out_lutmap;
+		}
+		fb_data->pxp_dma_dev = dmaengine_get_dma_device(chan);
+		fb_data->drm = imx_epdc_drm_init(&pdev->dev, fb_data, vmode,
+						  fb_data->pxp_dma_dev);
+		dma_release_channel(chan);
+		if (IS_ERR(fb_data->drm)) {
+			ret = PTR_ERR(fb_data->drm);
+			goto out_lutmap;
+		}
+		init_completion(&fb_data->firmware_done);
+		g_fb_data = fb_data;
+		pm_runtime_enable(fb_data->dev);
+
+		ret = mxc_epdc_fb_init_hw(info);
+		if (ret) {
+			dev_err(fb_data->dev, "Failed to request EPDC firmware: %d\n", ret);
+			complete_all(&fb_data->firmware_done);
+		}
+		return 0;
+	}
+
+#ifdef CONFIG_FB_MXC_EINK_AUTO_UPDATE_MODE
+	info->fbdefio = &mxc_epdc_fb_defio;
+	fb_deferred_io_init(info);
+#endif
+
 	/* Register FB */
 	ret = register_framebuffer(info);
 	if (ret) {
 		dev_err(&pdev->dev,
 			"register_framebuffer failed with error %d\n", ret);
+#ifdef CONFIG_FB_MXC_EINK_AUTO_UPDATE_MODE
+		fb_deferred_io_cleanup(info);
+#endif
 		goto out_lutmap;
 	}
 
@@ -5738,20 +6024,16 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 out_lutmap:
 	kfree(fb_data->pxp_conf.proc_data.lut_map);
 out_dma_work_buf:
-	dma_free_wc(&pdev->dev, fb_data->working_buffer_size,
-		    fb_data->working_buffer_virt, fb_data->working_buffer_phys);
-out_copybuffer:
-	dma_free_wc(&pdev->dev, fb_data->max_pix_size*2,
-		    fb_data->virt_addr_copybuf,
-		    fb_data->phys_addr_copybuf);
+	if (fb_data->epdc_irq)
+		devm_free_irq(&pdev->dev, fb_data->epdc_irq, fb_data);
+	if (fb_data->epdc_intr_workqueue)
+		destroy_workqueue(fb_data->epdc_intr_workqueue);
+	if (fb_data->epdc_submit_workqueue)
+		destroy_workqueue(fb_data->epdc_submit_workqueue);
+	cancel_delayed_work_sync(&fb_data->epdc_done_work);
+	kfree(fb_data->lut_update_order);
 out_upd_buffers:
-	for (i = 0; i < fb_data->max_num_buffers; i++)
-		if (fb_data->virt_addr_updbuf[i] != NULL)
-			kfree(fb_data->virt_addr_updbuf[i]);
-	if (fb_data->virt_addr_updbuf != NULL)
-		kfree(fb_data->virt_addr_updbuf);
-	if (fb_data->phys_addr_updbuf != NULL)
-		kfree(fb_data->phys_addr_updbuf);
+	epdc_free_dma_buffers(fb_data);
 out_upd_lists:
 	list_for_each_entry_safe(plist, temp_list, &fb_data->upd_buf_free_list,
 			list) {
@@ -5765,7 +6047,11 @@ out_dma_fb:
 out_cmap:
 	fb_dealloc_cmap(&info->cmap);
 out_fbdata:
-	kfree(fb_data);
+	if (!IS_ERR_OR_NULL(fb_data->gpr))
+		regmap_update_bits(fb_data->gpr, fb_data->req_gpr,
+				   BIT(fb_data->req_bit), BIT(fb_data->req_bit));
+	platform_set_drvdata(pdev, NULL);
+	framebuffer_release(&fb_data->info);
 out:
 	return ret;
 }
@@ -5774,41 +6060,31 @@ static void mxc_epdc_fb_remove(struct platform_device *pdev)
 {
 	struct update_data_list *plist, *temp_list;
 	struct mxc_epdc_fb_data *fb_data = platform_get_drvdata(pdev);
-	int i;
+
+	if (IS_ENABLED(CONFIG_DRM_IMX_EPDC) && fb_data->drm) {
+		wait_for_completion(&fb_data->firmware_done);
+		imx_epdc_drm_unplug(fb_data->drm);
+	}
 
 	mxc_epdc_fb_blank(FB_BLANK_POWERDOWN, &fb_data->info);
 
-	flush_workqueue(fb_data->epdc_submit_workqueue);
+	devm_free_irq(&pdev->dev, fb_data->epdc_irq, fb_data);
+	cancel_delayed_work_sync(&fb_data->epdc_done_work);
 	destroy_workqueue(fb_data->epdc_submit_workqueue);
+	destroy_workqueue(fb_data->epdc_intr_workqueue);
 
-	unregister_framebuffer(&fb_data->info);
+	if (!fb_data->drm)
+		unregister_framebuffer(&fb_data->info);
 
-	for (i = 0; i < fb_data->max_num_buffers; i++)
-		if (fb_data->virt_addr_updbuf[i] != NULL)
-			kfree(fb_data->virt_addr_updbuf[i]);
-	if (fb_data->virt_addr_updbuf != NULL)
-		kfree(fb_data->virt_addr_updbuf);
-	if (fb_data->phys_addr_updbuf != NULL)
-		kfree(fb_data->phys_addr_updbuf);
-
-	dma_free_wc(&pdev->dev, fb_data->working_buffer_size,
-				fb_data->working_buffer_virt,
-				fb_data->working_buffer_phys);
-	if (fb_data->waveform_buffer_virt != NULL)
-		dma_free_wc(&pdev->dev, fb_data->waveform_buffer_size,
-				fb_data->waveform_buffer_virt,
-				fb_data->waveform_buffer_phys);
-	if (fb_data->virt_addr_copybuf != NULL)
-		dma_free_wc(&pdev->dev, fb_data->max_pix_size*2,
-				fb_data->virt_addr_copybuf,
-				fb_data->phys_addr_copybuf);
+	epdc_free_dma_buffers(fb_data);
 	list_for_each_entry_safe(plist, temp_list, &fb_data->upd_buf_free_list,
 			list) {
 		list_del(&plist->list);
 		kfree(plist);
 	}
 #ifdef CONFIG_FB_MXC_EINK_AUTO_UPDATE_MODE
-	fb_deferred_io_cleanup(&fb_data->info);
+	if (!fb_data->drm)
+		fb_deferred_io_cleanup(&fb_data->info);
 #endif
 
 	dma_free_wc(&pdev->dev, fb_data->map_size, fb_data->info.screen_base,
@@ -5820,11 +6096,17 @@ static void mxc_epdc_fb_remove(struct platform_device *pdev)
 
 	fb_dealloc_cmap(&fb_data->info.cmap);
 
-	framebuffer_release(&fb_data->info);
 	if (!IS_ERR_OR_NULL(fb_data->gpr))
 		regmap_update_bits(fb_data->gpr, fb_data->req_gpr,
 			1 << fb_data->req_bit, 1 << fb_data->req_bit);
 	platform_set_drvdata(pdev, NULL);
+	if (g_fb_data == fb_data)
+		g_fb_data = NULL;
+	pm_runtime_disable(fb_data->dev);
+	kfree(fb_data->pxp_conf.proc_data.lut_map);
+	kfree(fb_data->lut_update_order);
+	kfree(fb_data->temp_range_bounds);
+	framebuffer_release(&fb_data->info);
 }
 
 #ifdef CONFIG_PM_SLEEP
@@ -5970,27 +6252,26 @@ static void pxp_dma_done(void *arg)
 	complete(&fb_data->pxp_tx_cmpl);
 }
 
-static bool chan_filter(struct dma_chan *chan, void *arg)
+static bool chan_filter(struct dma_chan *chan, void *dma_dev)
 {
-	if (imx_dma_is_pxp(chan))
-		return true;
-	else
-		return false;
+	return imx_dma_is_pxp(chan) &&
+	       (!dma_dev || dmaengine_get_dma_device(chan) == dma_dev);
 }
 
-/* Function to request PXP DMA channel */
-static int pxp_chan_init(struct mxc_epdc_fb_data *fb_data)
+static struct dma_chan *epdc_request_pxp_channel(struct device *dma_dev)
 {
 	dma_cap_mask_t mask;
-	struct dma_chan *chan;
 
-	/*
-	 * Request a free channel
-	 */
 	dma_cap_zero(mask);
 	dma_cap_set(DMA_SLAVE, mask);
 	dma_cap_set(DMA_PRIVATE, mask);
-	chan = dma_request_channel(mask, chan_filter, NULL);
+	return dma_request_channel(mask, chan_filter, dma_dev);
+}
+
+static int pxp_chan_init(struct mxc_epdc_fb_data *fb_data)
+{
+	struct dma_chan *chan = epdc_request_pxp_channel(fb_data->pxp_dma_dev);
+
 	if (!chan) {
 		dev_err(fb_data->dev, "Unsuccessfully received channel!!!!\n");
 		return -EBUSY;
@@ -6184,7 +6465,8 @@ static int pxp_clear_wb_work_func(struct mxc_epdc_fb_data *fb_data)
 
 /* PS_AS_OUT */
 static int pxp_legacy_process(struct mxc_epdc_fb_data *fb_data,
-			      u32 src_width, u32 src_height,
+			      u32 src_width, u32 src_height, u32 cpp,
+			      u32 input_format,
 			      struct mxcfb_rect *update_region)
 {
 	dma_cookie_t cookie;
@@ -6194,7 +6476,6 @@ static int pxp_legacy_process(struct mxc_epdc_fb_data *fb_data,
 	struct dma_async_tx_descriptor *txd;
 	struct pxp_config_data *pxp_conf = &fb_data->pxp_conf;
 	struct pxp_proc_data *proc_data = &fb_data->pxp_conf.proc_data;
-	struct fb_var_screeninfo *screeninfo = &fb_data->info.var;
 	int i, ret;
 	int length;
 
@@ -6248,7 +6529,8 @@ static int pxp_legacy_process(struct mxc_epdc_fb_data *fb_data,
 	 * probe() and should not need to be changed.
 	 */
 	pxp_conf->s0_param.width = src_width;
-	pxp_conf->s0_param.stride = (screeninfo->bits_per_pixel * src_width) >> 3;
+	pxp_conf->s0_param.stride = cpp * src_width;
+	pxp_conf->s0_param.pixel_fmt = input_format;
 	pxp_conf->s0_param.height = src_height;
 	proc_data->srect.top = update_region->top;
 	proc_data->srect.left = update_region->left;
@@ -6556,7 +6838,11 @@ static int pxp_wfe_a_process(struct mxc_epdc_fb_data *fb_data,
 	/* upd buffer left and top should be always 0 */
 	pxp_conf->wfe_a_fetch_param[0].left = 0;
 	pxp_conf->wfe_a_fetch_param[0].top = 0;
-	if (proc_data->dither_mode) {
+	if (epdc_prepared_gray(&upd_data_list->update_desc->source)) {
+		pxp_conf->wfe_a_fetch_param[0].paddr = upd_data_list->update_desc->source.addr;
+		pxp_conf->wfe_a_fetch_param[0].left = update_region->left;
+		pxp_conf->wfe_a_fetch_param[0].top = update_region->top;
+	} else if (proc_data->dither_mode) {
 		pxp_conf->wfe_a_fetch_param[0].paddr = fb_data->phys_addr_y4;
 	} else {
 		is_transform = ((upd_data_list->update_desc->upd_data.flags &
@@ -6566,7 +6852,8 @@ static int pxp_wfe_a_process(struct mxc_epdc_fb_data *fb_data,
 			(proc_data->hflip == 0) && (proc_data->vflip == 0)) ?
 			true : false;
 
-		if ((fb_data->epdc_fb_var.rotate == FB_ROTATE_UR) &&
+		if (!upd_data_list->update_desc->source.fb &&
+		    (fb_data->epdc_fb_var.rotate == FB_ROTATE_UR) &&
 			(fb_data->epdc_fb_var.grayscale == GRAYSCALE_8BIT) &&
 			!is_transform && (proc_data->dither_mode == 0) &&
 			!(upd_data_list->update_desc->upd_data.flags &
