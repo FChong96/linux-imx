@@ -14,10 +14,14 @@ allOf:
 
 properties:
   compatible:
-    enum:
-      - elan,ektf2127
-      - elan,ektf2132
-      - elan,ektf2232
+    oneOf:
+      - enum:
+          - elan,ektf2127
+          - elan,ektf2132
+          - elan,ektf2232
+      - items:
+          - const: eink,vb3300-foc-touch
+          - const: elan,ektf2127
 
   reg:
     maxItems: 1
@@ -28,11 +32,17 @@ properties:
   power-gpios:
     maxItems: 1
 
+  reset-gpios:
+    maxItems: 1
+
 required:
   - compatible
   - reg
   - interrupts
-  - power-gpios
+
+anyOf:
+  - required: [power-gpios]
+  - required: [reset-gpios]
 
 unevaluatedProperties: false
 

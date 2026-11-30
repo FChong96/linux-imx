@@ -46,6 +46,7 @@ struct ektf2127_ts {
 	struct i2c_client *client;
 	struct input_dev *input;
 	struct gpio_desc *power_gpios;
+	struct gpio_desc *reset_gpio;
 	struct touchscreen_properties prop;
 	int status_shift;
 };
@@ -171,6 +172,7 @@ static int ektf2127_start(struct input_dev *dev)
 
 	enable_irq(ts->client->irq);
 	gpiod_set_value_cansleep(ts->power_gpios, 1);
+	gpiod_set_value_cansleep(ts->reset_gpio, 0);
 
 	return 0;
 }
@@ -180,6 +182,7 @@ static void ektf2127_stop(struct input_dev *dev)
 	struct ektf2127_ts *ts = input_get_drvdata(dev);
 
 	disable_irq(ts->client->irq);
+	gpiod_set_value_cansleep(ts->reset_gpio, 1);
 	gpiod_set_value_cansleep(ts->power_gpios, 0);
 }
 
@@ -270,9 +273,20 @@ static int ektf2127_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	/* This requests the gpio *and* turns on the touchscreen controller */
-	ts->power_gpios = devm_gpiod_get(dev, "power", GPIOD_OUT_HIGH);
+	ts->power_gpios = devm_gpiod_get_optional(dev, "power", GPIOD_OUT_HIGH);
 	if (IS_ERR(ts->power_gpios))
 		return dev_err_probe(dev, PTR_ERR(ts->power_gpios), "Error getting power gpio\n");
+
+	ts->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(ts->reset_gpio))
+		return dev_err_probe(dev, PTR_ERR(ts->reset_gpio), "Error getting reset GPIO\n");
+	if (!ts->power_gpios && !ts->reset_gpio)
+		return dev_err_probe(dev, -EINVAL, "Missing power or reset GPIO\n");
+	if (ts->reset_gpio) {
+		usleep_range(5000, 6000);
+		gpiod_set_value_cansleep(ts->reset_gpio, 0);
+		msleep(200);
+	}
 
 	input = devm_input_allocate_device(dev);
 	if (!input)

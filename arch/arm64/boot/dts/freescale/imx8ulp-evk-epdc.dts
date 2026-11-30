@@ -16,6 +16,17 @@
 	#size-cells = <0>;
 	status = "okay";
 
+	/* The EPDC daughter card shares the DSI touchscreen reset and IRQ. */
+	/delete-node/ goodix@14;
+
+	touchscreen@15 {
+		compatible = "eink,vb3300-foc-touch", "elan,ektf2127";
+		reg = <0x15>;
+		interrupt-parent = <&rpmsg_gpiob>;
+		interrupts = <5 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pca6416_1 5 GPIO_ACTIVE_LOW>;
+	};
+
 	fp9931: fp9931@18 {
 		pinctrl-names = "default";
 		pinctrl-0 = <&pinctrl_pf9931>;
