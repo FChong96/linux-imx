@@ -1013,6 +1013,9 @@ struct pxp_devdata {
 	void (*pxp_data_path_config)(struct pxps *pxp);
 	void (*pxp_restart)(struct pxps *pxp);
 	unsigned int version;
+	/* Encoded AXI lengths for waveform fetch and scanline DMA. */
+	u8 wfe_fetch_burst;
+	u8 epd_rw_burst;
 	bool input_fetch_arbit_en;
 	const struct pxp_format_info *info;
 	u32 info_size;
@@ -1392,6 +1395,8 @@ static const struct pxp_devdata pxp_devdata[] = {
 		.pxp_data_path_config = NULL,
 		.pxp_restart = pxp_software_restart,
 		.version = PXP_V3_8ULP,
+		.wfe_fetch_burst = 1, /* 8 beats */
+		.epd_rw_burst = BV_PXP_WFE_A_STORE_CTRL_CH0_WR_NUM_BYTES__64_bytes,
 		.input_fetch_arbit_en = false,
 		.info = legacy_formats,
 		.info_size = ARRAY_SIZE(legacy_formats),
@@ -4984,6 +4989,8 @@ static void pxp_sram_init(struct pxps *pxp, u32 select,
  */
 static void pxp_wfe_a_configure(struct pxps *pxp)
 {
+	const u8 fetch_burst = pxp->devdata->wfe_fetch_burst;
+	const u8 rw_burst = pxp->devdata->epd_rw_burst;
 	struct pxp_config_data *pxp_conf = &pxp->pxp_conf_state;
 	struct pxp_proc_data *proc_data = &pxp_conf->proc_data;
 
@@ -4994,14 +5001,14 @@ static void pxp_wfe_a_configure(struct pxps *pxp)
 		BF_PXP_WFA_FETCH_CTRL_BF1_BYTES_PP(0) |
 		BF_PXP_WFA_FETCH_CTRL_BF1_LINE_MODE(0) |
 		BF_PXP_WFA_FETCH_CTRL_BF1_SRAM_IF(0) |
-		BF_PXP_WFA_FETCH_CTRL_BF1_BURST_LEN(0) |
+		BF_PXP_WFA_FETCH_CTRL_BF1_BURST_LEN(fetch_burst) |
 		BF_PXP_WFA_FETCH_CTRL_BF1_BYPASS_MODE(0) |
 		BF_PXP_WFA_FETCH_CTRL_BF2_EN(1) |
 		BF_PXP_WFA_FETCH_CTRL_BF2_HSK_MODE(0) |
 		BF_PXP_WFA_FETCH_CTRL_BF2_BYTES_PP(1) |
 		BF_PXP_WFA_FETCH_CTRL_BF2_LINE_MODE(0) |
 		BF_PXP_WFA_FETCH_CTRL_BF2_SRAM_IF(0) |
-		BF_PXP_WFA_FETCH_CTRL_BF2_BURST_LEN(0) |
+		BF_PXP_WFA_FETCH_CTRL_BF2_BURST_LEN(fetch_burst) |
 		BF_PXP_WFA_FETCH_CTRL_BF2_BYPASS_MODE(0),
 		pxp->base + HW_PXP_WFA_FETCH_CTRL);
 
@@ -5069,7 +5076,7 @@ static void pxp_wfe_a_configure(struct pxps *pxp)
 		BF_PXP_WFE_A_STORE_CTRL_CH0_STORE_MEMORY_EN(1)|
 		BF_PXP_WFE_A_STORE_CTRL_CH0_PACK_IN_SEL(1)|
 		BF_PXP_WFE_A_STORE_CTRL_CH0_FILL_DATA_EN(0)|
-		BF_PXP_WFE_A_STORE_CTRL_CH0_WR_NUM_BYTES(8)|
+		BF_PXP_WFE_A_STORE_CTRL_CH0_WR_NUM_BYTES(rw_burst)|
 		BF_PXP_WFE_A_STORE_CTRL_CH0_COMBINE_2CHANNEL(1) |
 		BF_PXP_WFE_A_STORE_CTRL_CH0_ARBIT_EN(0),
 		pxp->base + HW_PXP_WFE_A_STORE_CTRL_CH0);
@@ -5084,7 +5091,7 @@ static void pxp_wfe_a_configure(struct pxps *pxp)
 		 BF_PXP_WFE_A_STORE_CTRL_CH1_STORE_BYPASS_EN(0)|
 		 BF_PXP_WFE_A_STORE_CTRL_CH1_STORE_MEMORY_EN(1)|
 		 BF_PXP_WFE_A_STORE_CTRL_CH1_PACK_IN_SEL(1)|
-		 BF_PXP_WFE_A_STORE_CTRL_CH1_WR_NUM_BYTES(16),
+		 BF_PXP_WFE_A_STORE_CTRL_CH1_WR_NUM_BYTES(rw_burst),
 		pxp->base + HW_PXP_WFE_A_STORE_CTRL_CH1);
 
 	__raw_writel(
@@ -6046,6 +6053,8 @@ static void pxp_wfe_a_process_v3p(struct pxps *pxp)
  */
 static void pxp_wfe_b_configure(struct pxps *pxp)
 {
+	const u8 fetch_burst = pxp->devdata->wfe_fetch_burst;
+	const u8 rw_burst = pxp->devdata->epd_rw_burst;
 	/* Fetch */
 	__raw_writel(
 		BF_PXP_WFB_FETCH_CTRL_BF1_EN(1) |
@@ -6053,7 +6062,7 @@ static void pxp_wfe_b_configure(struct pxps *pxp)
 		BF_PXP_WFB_FETCH_CTRL_BF1_BYTES_PP(0) |
 		BF_PXP_WFB_FETCH_CTRL_BF1_LINE_MODE(1) |
 		BF_PXP_WFB_FETCH_CTRL_BF1_SRAM_IF(1) |
-		BF_PXP_WFB_FETCH_CTRL_BF1_BURST_LEN(0) |
+		BF_PXP_WFB_FETCH_CTRL_BF1_BURST_LEN(fetch_burst) |
 		BF_PXP_WFB_FETCH_CTRL_BF1_BYPASS_MODE(0) |
 		BF_PXP_WFB_FETCH_CTRL_BF1_BORDER_MODE(1) |
 		BF_PXP_WFB_FETCH_CTRL_BF2_EN(1) |
@@ -6061,7 +6070,7 @@ static void pxp_wfe_b_configure(struct pxps *pxp)
 		BF_PXP_WFB_FETCH_CTRL_BF2_BYTES_PP(1) |
 		BF_PXP_WFB_FETCH_CTRL_BF2_LINE_MODE(1) |
 		BF_PXP_WFB_FETCH_CTRL_BF2_SRAM_IF(0) |
-		BF_PXP_WFB_FETCH_CTRL_BF2_BURST_LEN(0) |
+		BF_PXP_WFB_FETCH_CTRL_BF2_BURST_LEN(fetch_burst) |
 		BF_PXP_WFB_FETCH_CTRL_BF2_BORDER_MODE(1) |
 		BF_PXP_WFB_FETCH_CTRL_BF2_BYPASS_MODE(0),
 		pxp->base + HW_PXP_WFB_FETCH_CTRL);
@@ -6260,7 +6269,7 @@ static void pxp_wfe_b_configure(struct pxps *pxp)
 		BF_PXP_WFE_B_STORE_CTRL_CH0_STORE_MEMORY_EN(1)|
 		BF_PXP_WFE_B_STORE_CTRL_CH0_PACK_IN_SEL(1)|
 		BF_PXP_WFE_B_STORE_CTRL_CH0_FILL_DATA_EN(0)|
-		BF_PXP_WFE_B_STORE_CTRL_CH0_WR_NUM_BYTES(32)|
+		BF_PXP_WFE_B_STORE_CTRL_CH0_WR_NUM_BYTES(rw_burst)|
 		BF_PXP_WFE_B_STORE_CTRL_CH0_COMBINE_2CHANNEL(1) |
 		BF_PXP_WFE_B_STORE_CTRL_CH0_ARBIT_EN(0),
 		pxp->base + HW_PXP_WFE_B_STORE_CTRL_CH0);
@@ -6275,7 +6284,7 @@ static void pxp_wfe_b_configure(struct pxps *pxp)
 		BF_PXP_WFE_B_STORE_CTRL_CH1_STORE_BYPASS_EN(0)|
 		BF_PXP_WFE_B_STORE_CTRL_CH1_STORE_MEMORY_EN(0)|
 		BF_PXP_WFE_B_STORE_CTRL_CH1_PACK_IN_SEL(1)|
-		BF_PXP_WFE_B_STORE_CTRL_CH1_WR_NUM_BYTES(32),
+		BF_PXP_WFE_B_STORE_CTRL_CH1_WR_NUM_BYTES(rw_burst),
 		pxp->base + HW_PXP_WFE_B_STORE_CTRL_CH1);
 
 	__raw_writel(
@@ -6571,6 +6580,7 @@ static void pxp_wfe_b_configure(struct pxps *pxp)
  */
 static void pxp_wfe_b_process(struct pxps *pxp)
 {
+	const u8 fetch_burst = pxp->devdata->wfe_fetch_burst;
 	struct pxp_config_data *config_data = &pxp->pxp_conf_state;
 	struct pxp_proc_data *proc_data = &config_data->proc_data;
 	struct pxp_layer_param *fetch_ch0 = &config_data->wfe_b_fetch_param[0];
@@ -6622,7 +6632,7 @@ static void pxp_wfe_b_process(struct pxps *pxp)
 			BF_PXP_WFB_FETCH_CTRL_BF1_BYTES_PP(0) |
 			BF_PXP_WFB_FETCH_CTRL_BF1_LINE_MODE(1) |
 			BF_PXP_WFB_FETCH_CTRL_BF1_SRAM_IF(1) |
-			BF_PXP_WFB_FETCH_CTRL_BF1_BURST_LEN(0) |
+			BF_PXP_WFB_FETCH_CTRL_BF1_BURST_LEN(fetch_burst) |
 			BF_PXP_WFB_FETCH_CTRL_BF1_BYPASS_MODE(0) |
 			BF_PXP_WFB_FETCH_CTRL_BF1_BORDER_MODE(1) |
 			BF_PXP_WFB_FETCH_CTRL_BF2_EN(1) |
@@ -6630,7 +6640,7 @@ static void pxp_wfe_b_process(struct pxps *pxp)
 			BF_PXP_WFB_FETCH_CTRL_BF2_BYTES_PP(1) |
 			BF_PXP_WFB_FETCH_CTRL_BF2_LINE_MODE(1) |
 			BF_PXP_WFB_FETCH_CTRL_BF2_SRAM_IF(0) |
-			BF_PXP_WFB_FETCH_CTRL_BF2_BURST_LEN(0) |
+			BF_PXP_WFB_FETCH_CTRL_BF2_BURST_LEN(fetch_burst) |
 			BF_PXP_WFB_FETCH_CTRL_BF2_BORDER_MODE(1) |
 			BF_PXP_WFB_FETCH_CTRL_BF2_BYPASS_MODE(0),
 			pxp->base + HW_PXP_WFB_FETCH_CTRL);
@@ -6641,7 +6651,7 @@ static void pxp_wfe_b_process(struct pxps *pxp)
 			BF_PXP_WFB_FETCH_CTRL_BF1_BYTES_PP(0) |
 			BF_PXP_WFB_FETCH_CTRL_BF1_LINE_MODE(1) |
 			BF_PXP_WFB_FETCH_CTRL_BF1_SRAM_IF(0) |
-			BF_PXP_WFB_FETCH_CTRL_BF1_BURST_LEN(0) |
+			BF_PXP_WFB_FETCH_CTRL_BF1_BURST_LEN(fetch_burst) |
 			BF_PXP_WFB_FETCH_CTRL_BF1_BORDER_MODE(1) |
 			BF_PXP_WFB_FETCH_CTRL_BF1_BYPASS_MODE(0) |
 			BF_PXP_WFB_FETCH_CTRL_BF2_EN(1) |
@@ -6649,7 +6659,7 @@ static void pxp_wfe_b_process(struct pxps *pxp)
 			BF_PXP_WFB_FETCH_CTRL_BF2_BYTES_PP(1) |
 			BF_PXP_WFB_FETCH_CTRL_BF2_LINE_MODE(1) |
 			BF_PXP_WFB_FETCH_CTRL_BF2_SRAM_IF(0) |
-			BF_PXP_WFB_FETCH_CTRL_BF2_BURST_LEN(0) |
+			BF_PXP_WFB_FETCH_CTRL_BF2_BURST_LEN(fetch_burst) |
 			BF_PXP_WFB_FETCH_CTRL_BF2_BORDER_MODE(1) |
 			BF_PXP_WFB_FETCH_CTRL_BF2_BYPASS_MODE(0),
 			pxp->base + HW_PXP_WFB_FETCH_CTRL);
@@ -7233,6 +7243,7 @@ EXPORT_SYMBOL(pxp_get_collision_info);
 
 static void dither_prefetch_config(struct pxps *pxp)
 {
+	const u8 rw_burst = pxp->devdata->epd_rw_burst;
 	struct pxp_config_data *config_data = &pxp->pxp_conf_state;
 	struct pxp_layer_param *fetch_ch0 = &config_data->dither_fetch_param[0];
 	struct pxp_layer_param *fetch_ch1 = &config_data->dither_fetch_param[1];
@@ -7249,7 +7260,7 @@ static void dither_prefetch_config(struct pxps *pxp)
 			BF_PXP_DITHER_FETCH_CTRL_CH0_HFLIP(0) |
 			BF_PXP_DITHER_FETCH_CTRL_CH0_VFLIP(0) |
 			BF_PXP_DITHER_FETCH_CTRL_CH0_ROTATION_ANGLE(0) |
-			BF_PXP_DITHER_FETCH_CTRL_CH0_RD_NUM_BYTES(32) |
+			BF_PXP_DITHER_FETCH_CTRL_CH0_RD_NUM_BYTES(rw_burst) |
 			BF_PXP_DITHER_FETCH_CTRL_CH0_HANDSHAKE_SCAN_LINE_NUM(0) |
 			BF_PXP_DITHER_FETCH_CTRL_CH0_ARBIT_EN(0),
 			pxp->base + HW_PXP_DITHER_FETCH_CTRL_CH0);
@@ -7360,6 +7371,7 @@ static void dither_prefetch_config(struct pxps *pxp)
 
 static void dither_store_config(struct pxps *pxp)
 {
+	const u8 rw_burst = pxp->devdata->epd_rw_burst;
 	struct pxp_config_data *config_data = &pxp->pxp_conf_state;
 	struct pxp_layer_param *store_ch0 = &config_data->dither_store_param[0];
 	struct pxp_layer_param *store_ch1 = &config_data->dither_store_param[1];
@@ -7378,7 +7390,7 @@ static void dither_store_config(struct pxps *pxp)
 			BF_PXP_DITHER_STORE_CTRL_CH0_STORE_MEMORY_EN(1)|
 			BF_PXP_DITHER_STORE_CTRL_CH0_PACK_IN_SEL(0)|
 			BF_PXP_DITHER_STORE_CTRL_CH0_FILL_DATA_EN(0)|
-			BF_PXP_DITHER_STORE_CTRL_CH0_WR_NUM_BYTES(32)|
+			BF_PXP_DITHER_STORE_CTRL_CH0_WR_NUM_BYTES(rw_burst)|
 			BF_PXP_DITHER_STORE_CTRL_CH0_COMBINE_2CHANNEL(0) |
 			BF_PXP_DITHER_STORE_CTRL_CH0_ARBIT_EN(0),
 			pxp->base + HW_PXP_DITHER_STORE_CTRL_CH0);
@@ -7393,7 +7405,7 @@ static void dither_store_config(struct pxps *pxp)
 			BF_PXP_DITHER_STORE_CTRL_CH1_STORE_BYPASS_EN(0)|
 			BF_PXP_DITHER_STORE_CTRL_CH1_STORE_MEMORY_EN(1)|
 			BF_PXP_DITHER_STORE_CTRL_CH1_PACK_IN_SEL(0)|
-			BF_PXP_DITHER_STORE_CTRL_CH1_WR_NUM_BYTES(32),
+			BF_PXP_DITHER_STORE_CTRL_CH1_WR_NUM_BYTES(rw_burst),
 			pxp->base + HW_PXP_DITHER_STORE_CTRL_CH1);
 
 	__raw_writel(
@@ -7722,6 +7734,8 @@ static void pxp_dithering_configure_v3p(struct pxps *pxp)
 
 static void pxp_start2(struct pxps *pxp)
 {
+	const u8 fetch_burst = pxp->devdata->wfe_fetch_burst;
+	const u8 rw_burst = pxp->devdata->epd_rw_burst;
 	struct pxp_config_data *pxp_conf = &pxp->pxp_conf_state;
 	struct pxp_proc_data *proc_data = &pxp_conf->proc_data;
 	int dither_wfe_a_handshake = 0;
@@ -7785,7 +7799,7 @@ static void pxp_start2(struct pxps *pxp)
 			BF_PXP_DITHER_FETCH_CTRL_CH0_HFLIP(0) |
 			BF_PXP_DITHER_FETCH_CTRL_CH0_VFLIP(0) |
 			BF_PXP_DITHER_FETCH_CTRL_CH0_ROTATION_ANGLE(0) |
-			BF_PXP_DITHER_FETCH_CTRL_CH0_RD_NUM_BYTES(32) |
+			BF_PXP_DITHER_FETCH_CTRL_CH0_RD_NUM_BYTES(rw_burst) |
 			BF_PXP_DITHER_FETCH_CTRL_CH0_HANDSHAKE_SCAN_LINE_NUM(0) |
 			BF_PXP_DITHER_FETCH_CTRL_CH0_ARBIT_EN(0),
 			pxp->base + HW_PXP_DITHER_FETCH_CTRL_CH0);
@@ -7803,7 +7817,7 @@ static void pxp_start2(struct pxps *pxp)
 			BF_PXP_DITHER_STORE_CTRL_CH0_STORE_MEMORY_EN(1)|
 			BF_PXP_DITHER_STORE_CTRL_CH0_PACK_IN_SEL(0)|
 			BF_PXP_DITHER_STORE_CTRL_CH0_FILL_DATA_EN(0)|
-			BF_PXP_DITHER_STORE_CTRL_CH0_WR_NUM_BYTES(32)|
+			BF_PXP_DITHER_STORE_CTRL_CH0_WR_NUM_BYTES(rw_burst)|
 			BF_PXP_DITHER_STORE_CTRL_CH0_COMBINE_2CHANNEL(0) |
 			BF_PXP_DITHER_STORE_CTRL_CH0_ARBIT_EN(0),
 			pxp->base + HW_PXP_DITHER_STORE_CTRL_CH0);
@@ -7815,14 +7829,14 @@ static void pxp_start2(struct pxps *pxp)
 			BF_PXP_WFA_FETCH_CTRL_BF1_BYTES_PP(2) |
 			BF_PXP_WFA_FETCH_CTRL_BF1_LINE_MODE(0) |
 			BF_PXP_WFA_FETCH_CTRL_BF1_SRAM_IF(0) |
-			BF_PXP_WFA_FETCH_CTRL_BF1_BURST_LEN(0) |
+			BF_PXP_WFA_FETCH_CTRL_BF1_BURST_LEN(fetch_burst) |
 			BF_PXP_WFA_FETCH_CTRL_BF1_BYPASS_MODE(1) |
 			BF_PXP_WFA_FETCH_CTRL_BF2_EN(1) |
 			BF_PXP_WFA_FETCH_CTRL_BF2_HSK_MODE(0) |
 			BF_PXP_WFA_FETCH_CTRL_BF2_BYTES_PP(1) |
 			BF_PXP_WFA_FETCH_CTRL_BF2_LINE_MODE(0) |
 			BF_PXP_WFA_FETCH_CTRL_BF2_SRAM_IF(0) |
-			BF_PXP_WFA_FETCH_CTRL_BF2_BURST_LEN(0) |
+			BF_PXP_WFA_FETCH_CTRL_BF2_BURST_LEN(fetch_burst) |
 			BF_PXP_WFA_FETCH_CTRL_BF2_BYPASS_MODE(0),
 			pxp->base + HW_PXP_WFA_FETCH_CTRL);
 
@@ -7839,7 +7853,7 @@ static void pxp_start2(struct pxps *pxp)
 			BF_PXP_DITHER_STORE_CTRL_CH0_STORE_MEMORY_EN(1)|
 			BF_PXP_DITHER_STORE_CTRL_CH0_PACK_IN_SEL(0)|
 			BF_PXP_DITHER_STORE_CTRL_CH0_FILL_DATA_EN(0)|
-			BF_PXP_DITHER_STORE_CTRL_CH0_WR_NUM_BYTES(32)|
+			BF_PXP_DITHER_STORE_CTRL_CH0_WR_NUM_BYTES(rw_burst)|
 			BF_PXP_DITHER_STORE_CTRL_CH0_COMBINE_2CHANNEL(0) |
 			BF_PXP_DITHER_STORE_CTRL_CH0_ARBIT_EN(0),
 			pxp->base + HW_PXP_DITHER_STORE_CTRL_CH0);
@@ -7851,14 +7865,14 @@ static void pxp_start2(struct pxps *pxp)
 			BF_PXP_WFA_FETCH_CTRL_BF1_BYTES_PP(0) |
 			BF_PXP_WFA_FETCH_CTRL_BF1_LINE_MODE(0) |
 			BF_PXP_WFA_FETCH_CTRL_BF1_SRAM_IF(0) |
-			BF_PXP_WFA_FETCH_CTRL_BF1_BURST_LEN(0) |
+			BF_PXP_WFA_FETCH_CTRL_BF1_BURST_LEN(fetch_burst) |
 			BF_PXP_WFA_FETCH_CTRL_BF1_BYPASS_MODE(0) |
 			BF_PXP_WFA_FETCH_CTRL_BF2_EN(1) |
 			BF_PXP_WFA_FETCH_CTRL_BF2_HSK_MODE(0) |
 			BF_PXP_WFA_FETCH_CTRL_BF2_BYTES_PP(1) |
 			BF_PXP_WFA_FETCH_CTRL_BF2_LINE_MODE(0) |
 			BF_PXP_WFA_FETCH_CTRL_BF2_SRAM_IF(0) |
-			BF_PXP_WFA_FETCH_CTRL_BF2_BURST_LEN(0) |
+			BF_PXP_WFA_FETCH_CTRL_BF2_BURST_LEN(fetch_burst) |
 			BF_PXP_WFA_FETCH_CTRL_BF2_BYPASS_MODE(0),
 			pxp->base + HW_PXP_WFA_FETCH_CTRL);
 		}
@@ -7875,7 +7889,7 @@ static void pxp_start2(struct pxps *pxp)
 			BF_PXP_WFE_A_STORE_CTRL_CH1_STORE_BYPASS_EN(0)|
 			BF_PXP_WFE_A_STORE_CTRL_CH1_STORE_MEMORY_EN(1)|
 			BF_PXP_WFE_A_STORE_CTRL_CH1_PACK_IN_SEL(1)|
-			BF_PXP_WFE_A_STORE_CTRL_CH1_WR_NUM_BYTES(16),
+			BF_PXP_WFE_A_STORE_CTRL_CH1_WR_NUM_BYTES(rw_burst),
 			pxp->base + HW_PXP_WFE_A_STORE_CTRL_CH1);
 
 			/* WFE_B fetch */
@@ -7885,7 +7899,7 @@ static void pxp_start2(struct pxps *pxp)
 			BF_PXP_WFB_FETCH_CTRL_BF1_BYTES_PP(0) |
 			BF_PXP_WFB_FETCH_CTRL_BF1_LINE_MODE(1) |
 			BF_PXP_WFB_FETCH_CTRL_BF1_SRAM_IF(1) |
-			BF_PXP_WFB_FETCH_CTRL_BF1_BURST_LEN(0) |
+			BF_PXP_WFB_FETCH_CTRL_BF1_BURST_LEN(fetch_burst) |
 			BF_PXP_WFB_FETCH_CTRL_BF1_BORDER_MODE(1) |
 			BF_PXP_WFB_FETCH_CTRL_BF1_BYPASS_MODE(0) |
 			BF_PXP_WFB_FETCH_CTRL_BF2_EN(1) |
@@ -7893,7 +7907,7 @@ static void pxp_start2(struct pxps *pxp)
 			BF_PXP_WFB_FETCH_CTRL_BF2_BYTES_PP(1) |
 			BF_PXP_WFB_FETCH_CTRL_BF2_LINE_MODE(1) |
 			BF_PXP_WFB_FETCH_CTRL_BF2_SRAM_IF(0) |
-			BF_PXP_WFB_FETCH_CTRL_BF2_BURST_LEN(0) |
+			BF_PXP_WFB_FETCH_CTRL_BF2_BURST_LEN(fetch_burst) |
 			BF_PXP_WFB_FETCH_CTRL_BF2_BORDER_MODE(1) |
 			BF_PXP_WFB_FETCH_CTRL_BF2_BYPASS_MODE(0),
 			pxp->base + HW_PXP_WFB_FETCH_CTRL);
@@ -7909,7 +7923,7 @@ static void pxp_start2(struct pxps *pxp)
 			BF_PXP_WFE_A_STORE_CTRL_CH1_STORE_BYPASS_EN(0)|
 			BF_PXP_WFE_A_STORE_CTRL_CH1_STORE_MEMORY_EN(1)|
 			BF_PXP_WFE_A_STORE_CTRL_CH1_PACK_IN_SEL(1)|
-			BF_PXP_WFE_A_STORE_CTRL_CH1_WR_NUM_BYTES(16),
+			BF_PXP_WFE_A_STORE_CTRL_CH1_WR_NUM_BYTES(rw_burst),
 			pxp->base + HW_PXP_WFE_A_STORE_CTRL_CH1);
 		}
 
